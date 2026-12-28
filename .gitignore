@@ -1,0 +1,11 @@
+.tooling/
+data/
+*.exe
+*.test
+*.prof
+web/node_modules/
+web/dist/
+web/test-results/
+web/playwright-report/
+server/ui/*
+!server/ui/.keep

@@ -1,0 +1,11 @@
+.tooling
+.git
+data
+docs
+**/node_modules
+**/test-results
+**/playwright-report
+server/ui/assets
+server/ui/index.html
+*.exe
+*.prof

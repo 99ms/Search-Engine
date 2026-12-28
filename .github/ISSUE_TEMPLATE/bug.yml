@@ -1,0 +1,16 @@
+name: Bug report
+description: Report unexpected behavior
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: Version, operating system and build
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction and expected behavior
+      description: Use a synthetic example and remove secrets and private document text.
+    validations:
+      required: true
