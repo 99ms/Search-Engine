@@ -84,6 +84,15 @@ func TestPostingEncodingAndSets(t *testing.T) {
 			t.Fatal(restored)
 		}
 	}
+	frequencies, err := postingFrequencies(raw)
+	if err != nil || frequencies != (fieldFrequencies{3, 0, 2}) {
+		t.Fatalf("frequencies = %v, error = %v", frequencies, err)
+	}
+	for _, invalid := range [][]byte{nil, {255}, {1, 0}, {0, 0, 0}, append(slices.Clone(raw), 0)} {
+		if _, err := postingFrequencies(invalid); !errors.Is(err, errInvalidPosting) {
+			t.Fatalf("accepted invalid posting framing %v, error = %v", invalid, err)
+		}
+	}
 	for _, invalid := range [][]byte{nil, {255}, {1, 0}, {2, 0, 0, 0, 0}, append(raw, 0)} {
 		if _, err := decodePosting(invalid); err == nil {
 			t.Fatalf("accepted invalid record %v", invalid)
@@ -92,6 +101,46 @@ func TestPostingEncodingAndSets(t *testing.T) {
 	a, b := []uint64{1, 4, 7, 9}, []uint64{2, 4, 8, 9}
 	if !slices.Equal(intersect(a, b), []uint64{4, 9}) || !slices.Equal(union(a, b), []uint64{1, 2, 4, 7, 8, 9}) || !slices.Equal(difference(a, b), []uint64{1, 7}) {
 		t.Fatal("invalid merge")
+	}
+}
+
+func TestSearchDecodesPositionsOnlyForPhraseCandidates(t *testing.T) {
+	e := openTest(t)
+	createTest(t, e, "docs")
+	putTest(t, e, "docs",
+		Document{ID: "a", Content: "database database"},
+		Document{ID: "b", Content: "database migration database"},
+	)
+	ctx := t.Context()
+	repeated, err := e.Search(ctx, "docs", SearchOptions{Query: `content:"database database"`})
+	if err != nil || repeated.Total != 1 || repeated.Hits[0].Document.ID != "a" {
+		t.Fatalf("repeated phrase: %+v, error = %v", repeated, err)
+	}
+	// Keep a valid frequency and varint framing but repeat a position in "a".
+	// A query should only encounter that invalid delta when matching its positions.
+	err = e.db.Update(func(tx *bolt.Tx) error {
+		b, _, err := collection(tx, "docs")
+		if err != nil {
+			return err
+		}
+		id := b.Bucket(idsKey).Get([]byte("a"))
+		return b.Bucket(postingsKey).Bucket([]byte("database")).Put(id, []byte{0, 2, 0, 0, 0})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"content:database", "data*", "databse~1", "database AND NOT absent"} {
+		result, err := e.Search(ctx, "docs", SearchOptions{Query: query, Explain: true})
+		if err != nil || result.Total != 2 || result.Hits[0].Document.ID != "a" || result.Hits[0].Explanation[0].Frequency != 2 {
+			t.Fatalf("%q: %+v, error = %v", query, result, err)
+		}
+	}
+	result, err := e.Search(ctx, "docs", SearchOptions{Query: `content:"database migration"`})
+	if err != nil || result.Total != 1 || result.Hits[0].Document.ID != "b" {
+		t.Fatalf("selective phrase: %+v, error = %v", result, err)
+	}
+	if _, err := e.Search(ctx, "docs", SearchOptions{Query: `"database database"`}); !errors.Is(err, errInvalidPosting) {
+		t.Fatalf("expected phrase candidate decoding error, got %v", err)
 	}
 }
 
@@ -395,7 +444,11 @@ func FuzzPosting(f *testing.F) {
 		if len(s) > 1<<16 {
 			t.Skip()
 		}
+		frequencies, framingErr := postingFrequencies(s)
 		if p, err := decodePosting(s); err == nil {
+			if framingErr != nil || frequencies != (fieldFrequencies{uint32(len(p[0])), uint32(len(p[1])), uint32(len(p[2]))}) {
+				t.Fatalf("frequency scan disagrees with full decoder: %v, %v", frequencies, framingErr)
+			}
 			if _, err := decodePosting(encodePosting(p)); err != nil {
 				t.Fatal(err)
 			}

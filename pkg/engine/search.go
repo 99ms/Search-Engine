@@ -108,10 +108,15 @@ type termMatch struct {
 	field int
 }
 
+type postingRecord struct {
+	frequencies fieldFrequencies
+	encoded     []byte
+}
+
 type termData struct {
-	ids       []uint64
-	positions map[uint64]posting
-	df        uint64
+	ids     []uint64
+	records map[uint64]postingRecord
+	df      uint64
 }
 
 type evaluator struct {
@@ -119,7 +124,7 @@ type evaluator struct {
 	ctx          context.Context
 	bucket       *bolt.Bucket
 	index        Index
-	terms        map[string]termData
+	terms        map[string]*termData
 	scoring      map[termMatch]float64
 	highlight    map[termMatch]bool
 	expansions   map[string]bool
@@ -127,11 +132,11 @@ type evaluator struct {
 	postingCount int
 }
 
-func (e *evaluator) load(term string) (termData, error) {
+func (e *evaluator) load(term string) (*termData, error) {
 	if data, ok := e.terms[term]; ok {
 		return data, nil
 	}
-	data := termData{positions: map[uint64]posting{}, df: number(e.bucket.Bucket(termsKey).Get([]byte(term)))}
+	data := &termData{records: map[uint64]postingRecord{}, df: number(e.bucket.Bucket(termsKey).Get([]byte(term)))}
 	b := e.bucket.Bucket(postingsKey).Bucket([]byte(term))
 	if b != nil {
 		err := b.ForEach(func(k, v []byte) error {
@@ -146,29 +151,30 @@ func (e *evaluator) load(term string) (termData, error) {
 			if id == 0 {
 				return fmt.Errorf("invalid posting document key")
 			}
-			p, err := decodePosting(v)
+			frequencies, err := postingFrequencies(v)
 			if err != nil {
 				return err
 			}
-			data.positions[id] = p
+			// bbolt owns v for the lifetime of this search's read transaction.
+			data.records[id] = postingRecord{frequencies: frequencies, encoded: v}
 			data.ids = append(data.ids, id)
 			return nil
 		})
 		if err != nil {
-			return termData{}, err
+			return nil, err
 		}
 	}
 	e.terms[term] = data
 	return data, nil
 }
 
-func idsInField(data termData, field int) []uint64 {
+func idsInField(data *termData, field int) []uint64 {
 	if field < 0 {
 		return data.ids
 	}
 	ids := make([]uint64, 0, len(data.ids))
 	for _, id := range data.ids {
-		if len(data.positions[id][field]) > 0 {
+		if data.records[id].frequencies[field] > 0 {
 			ids = append(ids, id)
 		}
 	}
@@ -265,7 +271,9 @@ func (e *evaluator) addScore(term string, field int, weight float64) {
 }
 
 func (e *evaluator) phrase(tokens []Token, field int, positive bool) (matchSet, error) {
-	postings := make([]termData, len(tokens))
+	terms := make([]*termData, 0, len(tokens))
+	slots := make(map[*termData]int, len(tokens))
+	order := make([]int, len(tokens))
 	sets := make([][]uint64, len(tokens))
 	for i, t := range tokens {
 		if t.Position != uint32(i) {
@@ -275,7 +283,13 @@ func (e *evaluator) phrase(tokens []Token, field int, positive bool) (matchSet, 
 		if err != nil {
 			return matchSet{}, err
 		}
-		postings[i] = data
+		slot, ok := slots[data]
+		if !ok {
+			slot = len(terms)
+			slots[data] = slot
+			terms = append(terms, data)
+		}
+		order[i] = slot
 		sets[i] = idsInField(data, field)
 	}
 	sort.Slice(sets, func(i, j int) bool { return len(sets[i]) < len(sets[j]) })
@@ -284,11 +298,19 @@ func (e *evaluator) phrase(tokens []Token, field int, positive bool) (matchSet, 
 		ids = intersect(ids, s)
 	}
 	matches := make([]uint64, 0, len(ids))
+	positions := make([]posting, len(terms))
 	for _, id := range ids {
 		if err := e.ctx.Err(); err != nil {
 			return matchSet{}, err
 		}
-		if phraseMatches(postings, id, field) {
+		for i, term := range terms {
+			p, err := decodePostingInto(term.records[id].encoded, positions[i])
+			if err != nil {
+				return matchSet{}, err
+			}
+			positions[i] = p
+		}
+		if phraseMatches(positions, order, field) {
 			matches = append(matches, id)
 		}
 	}
@@ -303,15 +325,15 @@ func (e *evaluator) phrase(tokens []Token, field int, positive bool) (matchSet, 
 	return matchSet{ids: matches}, nil
 }
 
-func phraseMatches(postings []termData, id uint64, field int) bool {
+func phraseMatches(postings []posting, order []int, field int) bool {
 	for f := range fields {
 		if field >= 0 && f != field {
 			continue
 		}
-		for _, start := range postings[0].positions[id][f] {
+		for _, start := range postings[order[0]][f] {
 			found := true
-			for i := 1; i < len(postings); i++ {
-				if _, ok := slices.BinarySearch(postings[i].positions[id][f], start+uint32(i)); !ok {
+			for i, slot := range order[1:] {
+				if _, ok := slices.BinarySearch(postings[slot][f], start+uint32(i+1)); !ok {
 					found = false
 					break
 				}
@@ -338,8 +360,8 @@ func (e *evaluator) score(id uint64, lengths [3]uint64, terms []termMatch, expla
 	var explanation []Contribution
 	for _, entry := range terms {
 		data := e.terms[entry.term]
-		for f, p := range data.positions[id] {
-			if len(p) == 0 || (entry.field >= 0 && entry.field != f) {
+		for f, frequency := range data.records[id].frequencies {
+			if frequency == 0 || (entry.field >= 0 && entry.field != f) {
 				continue
 			}
 			if entry.field >= 0 && e.scoring[termMatch{term: entry.term, field: -1}] >= e.scoring[entry] {
@@ -357,13 +379,13 @@ func (e *evaluator) score(id uint64, lengths [3]uint64, terms []termMatch, expla
 			if e.baseline == "bm25" || e.baseline == "tf" {
 				fieldWeight = 1
 			}
-			value := weight * fieldWeight * bm25(e.index.Documents, data.df, len(p), lengths[f], avg, r.K1, r.B)
+			value := weight * fieldWeight * bm25(e.index.Documents, data.df, int(frequency), lengths[f], avg, r.K1, r.B)
 			if e.baseline == "tf" {
-				value = weight * float64(len(p))
+				value = weight * float64(frequency)
 			}
 			score += value
 			if explain {
-				explanation = append(explanation, Contribution{entry.term, fields[f], len(p), data.df, lengths[f], avg, fieldWeight, weight, value})
+				explanation = append(explanation, Contribution{entry.term, fields[f], int(frequency), data.df, lengths[f], avg, fieldWeight, weight, value})
 			}
 		}
 	}
@@ -535,7 +557,7 @@ func (e *Engine) Search(ctx context.Context, id string, o SearchOptions) (Result
 		}
 		ev := evaluator{
 			baseline: o.Baseline, ctx: ctx, bucket: b, index: m,
-			terms: map[string]termData{}, scoring: map[termMatch]float64{},
+			terms: map[string]*termData{}, scoring: map[termMatch]float64{},
 			highlight: map[termMatch]bool{}, expansions: map[string]bool{}, normalized: map[string]bool{},
 		}
 		set, err := ev.evaluate(expr, -1, true)
@@ -609,8 +631,8 @@ func (e *Engine) Search(ctx context.Context, id string, o SearchOptions) (Result
 			}
 			var matched [3]map[string]bool
 			for match := range ev.highlight {
-				for f, positions := range ev.terms[match.term].positions[top.id] {
-					if len(positions) == 0 || (match.field >= 0 && match.field != f) {
+				for f, frequency := range ev.terms[match.term].records[top.id].frequencies {
+					if frequency == 0 || (match.field >= 0 && match.field != f) {
 						continue
 					}
 					if matched[f] == nil {

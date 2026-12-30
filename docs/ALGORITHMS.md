@@ -11,7 +11,7 @@ for token in each searchable field:
     postings[token.term][document][field].append(token.position)
 ```
 
-bbolt groups records into a bucket per term and stores keys in internal ID order. For example, `database → {7: title [0], 14: content [1, 8]}`. Seek to one term, then scan its posting cursor. For lists `[1, 4, 7]` and `[2, 4, 9]`, intersection yields `[4]`, union yields `[1, 2, 4, 7, 9]`, and difference yields `[1, 7]`. Each merge advances the pointer for the lower ID or advances both for equality. Time is O(A+B). Intersection allocates up to min(A,B) IDs and union up to A+B. See `postings.go` and `search.go`. Decoding all positions simplifies phrase reuse and costs memory for common terms.
+bbolt groups records into a bucket per term and stores keys in internal ID order. For example, `database → {7: title [0], 14: content [1, 8]}`. Seek to one term, then scan its posting cursor. For lists `[1, 4, 7]` and `[2, 4, 9]`, intersection yields `[4]`, union yields `[1, 2, 4, 7, 9]`, and difference yields `[1, 7]`. Each merge advances the pointer for the lower ID or advances both for equality. Time is O(A+B). Intersection allocates up to min(A,B) IDs and union up to A+B. See `postings.go` and `search.go`. Posting scans read the field frequencies and walk varint boundaries. They retain a reference to the encoded record for phrase evaluation within the same read transaction.
 
 ## Query parsing and Boolean evaluation
 
@@ -33,7 +33,7 @@ for each remaining document and allowed field:
         check positions start+1, start+2, ... by binary search
 ```
 
-`database [2, 6]` and `migration [3, 9]` match at start 2. The searches for the remaining terms are logarithmic in each term's field frequency. For first-term frequency F and a phrase of P tokens, positional work for one field is O(F × P × log(max field frequency)). Space is the decoded postings and candidate lists. The same field must contain every position, and repeated terms reuse the same posting array. See `phrase` and `phraseMatches` in `search.go`.
+`database [2, 6]` and `migration [3, 9]` match at start 2. After intersection, phrase evaluation reconstructs each surviving document's positions from its encoded postings. It reuses one buffer per distinct phrase term across candidates, and repeated terms share the same buffer. The searches for the remaining terms are logarithmic in each term's field frequency. For first-term frequency F and a phrase of P tokens, positional matching for one field is O(F × P × log(max field frequency)), in addition to decoding that candidate's positions. The same field must contain every position. See `phrase` and `phraseMatches` in `search.go`.
 
 ## Field-weighted BM25
 

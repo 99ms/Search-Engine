@@ -33,6 +33,8 @@ Top-level `indexes/_format` and each index's metadata carry a version. Database 
 
 Each posting encodes three field arrays in fixed order. For each field it stores a uvarint count and that many uvarint position deltas. The first position is relative to zero. Subsequent positions must increase strictly. No additional compression is used. For title positions `[0, 2]`, no content positions, and tag position `[1]`, the bytes are `02 00 02 00 01 01`. Term frequency is the number of positions in a field. The bbolt sequence key yields sorted document IDs through cursor traversal.
 
+Search reads frequencies and checks posting framing by scanning delta boundaries. Phrase checks reconstruct positions for intersected candidates and validate those deltas. Index verification validates complete position streams across the collection.
+
 The engine prepares token maps before entering the writer. One bbolt transaction changes the old and new postings, ID mappings, checksums, vectors, documents, and metadata. Each search reads one repeatable snapshot. A crawler or directory ingest can commit multiple batches, so completed batches remain visible after later failure or cancellation.
 
 Verify reanalyzes stored text and checks the expected posting bytes, references, dictionary counts, and metadata totals. Rebuild regenerates derived buckets in one transaction. It requires readable canonical documents, supported metadata, and matching document checksums. A malformed document record needs restore from a validated snapshot or source re-ingestion.

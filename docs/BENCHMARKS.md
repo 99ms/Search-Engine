@@ -56,3 +56,36 @@ Observed with `go test ./pkg/engine -run '^$' -bench . -benchtime 400ms -benchme
 | Index/update a batch of 100 | 19.50 ms | 5,474,275 | 31,563 |
 | Read one stored document | 25.95 µs | 5,680 | 64 |
 | Common query on 2,000 documents | 12.65 ms | 2,917,026 | 48,008 |
+
+## Lazy position decoding
+
+Compared the eager decoder at `2e6ef46` with the lazy decoder using the same prebuilt bbolt file for each corpus size. The files were populated by the baseline binary using the fixed-seed corpus generator from the CLI benchmark. Both binaries used Go 1.26.12 on the Windows amd64 workstation above with `GOMAXPROCS=4`.
+
+Each query and implementation ran twice, with four warm-up searches and 20 timed searches per run. The order was reversed for the second run. Medians and nearest-rank p95s pool the 40 timings. Allocated MiB per query is based on the change in Go's cumulative heap allocations during the timed samples. Small latencies near the Windows timer resolution are approximate.
+
+The query set was `database`, `"database migration"`, `micro*`, `databse~1`, `content:"heliotrope audit tracks an uncommon deployment marker"`, and `content:documentation`.
+
+| Documents | Query | Median ms, before → after | P95 ms, before → after | Allocated MiB/query, before → after |
+|---:|---|---:|---:|---:|
+| 1,000 | Term | 1.00 → 1.00 | 2.01 → 1.51 | 0.28 → 0.27 |
+| 1,000 | Phrase | 1.00 → 1.00 | 1.51 → 1.51 | 0.31 → 0.29 |
+| 1,000 | Prefix | 1.00 → 1.00 | 2.01 → 1.51 | 0.29 → 0.28 |
+| 1,000 | Fuzzy | 1.00 → 1.00 | 1.51 → 1.51 | 0.29 → 0.27 |
+| 1,000 | Selective phrase | 0.50 → <0.01 | 1.00 → 0.51 | 0.29 → 0.19 |
+| 1,000 | Common field term | 4.57 → 4.52 | 6.10 → 5.58 | 0.88 → 0.79 |
+| 10,000 | Term | 7.53 → 6.02 | 9.10 → 8.01 | 1.11 → 0.96 |
+| 10,000 | Phrase | 8.03 → 6.45 | 10.54 → 8.52 | 1.52 → 1.21 |
+| 10,000 | Prefix | 6.52 → 6.50 | 8.55 → 8.03 | 1.13 → 0.97 |
+| 10,000 | Fuzzy | 6.52 → 5.54 | 7.37 → 7.03 | 1.12 → 0.96 |
+| 10,000 | Selective phrase | 3.50 → 2.00 | 4.04 → 2.51 | 3.85 → 2.49 |
+| 10,000 | Common field term | 49.60 → 48.65 | 52.21 → 57.73 | 7.69 → 6.49 |
+| 50,000 | Term | 31.57 → 30.09 | 36.47 → 33.66 | 4.63 → 3.99 |
+| 50,000 | Phrase | 34.10 → 35.87 | 37.64 → 45.14 | 6.29 → 5.03 |
+| 50,000 | Prefix | 30.09 → 30.13 | 33.12 → 39.16 | 4.57 → 3.93 |
+| 50,000 | Fuzzy | 34.03 → 30.08 | 41.95 → 33.63 | 4.63 → 3.99 |
+| 50,000 | Selective phrase | 15.77 → 10.03 | 19.02 → 11.04 | 15.80 → 10.15 |
+| 50,000 | Common field term | 227.90 → 227.09 | 258.34 → 242.24 | 35.79 → 30.84 |
+
+Allocated bytes fell for every measured query shape and corpus size. At 50,000 documents, the selective phrase improved from 15.77 to 10.03 ms median, while the broad phrase slowed from 34.10 to 35.87 ms despite using less memory. The broad phrase intersects many of the postings it scans, so it still has to decode positions for many candidates after reading their frequencies.
+
+The same runs compared 14 query cases per corpus, including Boolean expressions, field restrictions, negative and repeated phrases, filters, and pagination. Results matched byte-for-byte after excluding execution duration, including hit counts, document order, scores, explanations, and snippets. The demo relevance output was identical.
